@@ -60,9 +60,11 @@ func (c *cluster) Close() {
 
 func (c *cluster) Stop() {
 
+	c.mu.Lock()
 	for _, p := range c.clusterMap {
 		p.Stop()
 	}
+	c.mu.Unlock()
 
 	c.Close()
 

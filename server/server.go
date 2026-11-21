@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"net/http"
@@ -23,19 +24,19 @@ var (
 )
 
 type server struct {
-	Host         string
-	HttpPort     int32
-	GrpcPort     int32
-	Seed         string
-	httpServer   *http.Server
-	grpcServer   *grpc.Server
-	grpcListener net.Listener
-	store        *storage.MemoryStore
-	cluster      cluster.IClusterService
+	Host       string
+	HttpPort   int32
+	GrpcPort   int32
+	Seed       string
+	httpServer *http.Server
+	grpcServer *grpc.Server
+	cancelSeed context.CancelFunc
+	store      *storage.MemoryStore
+	cluster    cluster.IClusterService
 }
 
 type IServer interface {
-	Start()
+	Start() error // returns once both listeners are open
 	Stop()
 	GetPeerList() []string
 	CopyReplica(replica *m.KeyValue)
@@ -49,38 +50,76 @@ func New(host string, grpcport int32, httpPort int32, seed string) IServer {
 		store: store, cluster: cluster.New(self, store)}
 }
 
-func (s *server) Start() {
+func (s *server) Start() error {
 
 	Log.Info().Msg("Starting Dynago server ")
 
-	s.cluster.Start()
-
-	go s.startGrpcServer(&s.Host, &s.GrpcPort)
-
-	if s.Seed != "" {
-		go client.CallGrpcServer(s.cluster, &s.Host, &s.GrpcPort, &s.Seed)
+	// Open both ports before serving anything, so a port conflict is
+	// returned as an error and nothing is left half-started.
+	grpcAddr := fmt.Sprintf("%s:%d", s.Host, s.GrpcPort)
+	grpcLis, err := net.Listen("tcp", grpcAddr)
+	if err != nil {
+		return fmt.Errorf("grpc listen on %s: %w", grpcAddr, err)
+	}
+	httpAddr := fmt.Sprintf("%s:%d", s.Host, s.HttpPort)
+	httpLis, err := net.Listen("tcp", httpAddr)
+	if err != nil {
+		grpcLis.Close()
+		return fmt.Errorf("http listen on %s: %w", httpAddr, err)
 	}
 
-	rbind := fmt.Sprintf("%s:%d", s.Host, s.HttpPort)
-	Log.Info().Str("Listening http", rbind).Send()
-	s.startGinServer(rbind)
+	s.grpcServer = grpc.NewServer()
+	pb.RegisterKVSeviceServer(s.grpcServer, &grpcserver.Server{Cluster: s.cluster})
+	go func() {
+		if err := s.grpcServer.Serve(grpcLis); err != nil {
+			Log.Error().Err(err).Msg("gRPC server stopped with error")
+		}
+	}()
+	Log.Info().Str("addr", grpcAddr).Msg("gRPC server listening")
 
+	s.httpServer = &http.Server{Handler: s.router()}
+	go func() {
+		if err := s.httpServer.Serve(httpLis); err != nil && err != http.ErrServerClosed {
+			Log.Error().Err(err).Msg("HTTP server stopped with error")
+		}
+	}()
+	Log.Info().Str("addr", httpAddr).Msg("HTTP server listening")
+
+	s.cluster.Start()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	s.cancelSeed = cancel
+	if s.Seed != "" {
+		go client.CallGrpcServer(ctx, s.cluster, &s.Host, &s.GrpcPort, &s.Seed)
+	}
+
+	return nil
 }
 
+// Stop shuts the node down. It must only be called after a successful Start.
 func (s *server) Stop() {
 
-	Log.Info().Msg("shutting down cluster")
-	s.cluster.Stop()
-	time.Sleep(5 * time.Second)
-	s.stopGinServer()
-	s.stopGrpcServer()
+	Log.Info().Msg("Stopping Dynago server")
 
+	s.cancelSeed()   // stop redialing the seed
+	s.cluster.Stop() // stop gossip and close peer connections
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := s.httpServer.Shutdown(ctx); err != nil {
+		Log.Error().Err(err).Msg("HTTP server shutdown")
+	}
+
+	// Stop, not GracefulStop: the long-lived Communicate streams may never end.
+	s.grpcServer.Stop()
+
+	Log.Info().Msg("Dynago server stopped")
 }
 
-func (s *server) startGinServer(rbind string) {
+// router builds the HTTP routes.
+func (s *server) router() http.Handler {
 	router := gin.Default()
 
-	// Define your routes here
 	router.GET("/ping", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"message": "pong"})
 	})
@@ -89,64 +128,7 @@ func (s *server) startGinServer(rbind string) {
 	router.POST("/kvstore", s.setValue)
 	router.GET("/members", s.getMembers)
 
-	// Initialize the HTTP server
-	s.httpServer = &http.Server{
-		Addr:    rbind,
-		Handler: router,
-	}
-
-	Log.Info().Str("Starting server at %s\n", rbind).Send()
-	if err := s.httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		Log.Error().AnErr("Server failed to start: %v\n", err)
-
-	}
-
-	Log.Info().Msg("Exiting server")
-
-}
-
-func (s *server) stopGinServer() {
-	if s.httpServer != nil {
-		Log.Info().Msg("Stopping server immediately...")
-
-		// Forcefully close the server
-		if err := s.httpServer.Close(); err != nil {
-			Log.Fatal().AnErr("Server forced to shutdown with error: %v\n", err)
-		}
-		Log.Info().Msg("Server stopped immediately.")
-	} else {
-		Log.Info().Msg("Server is not running.")
-	}
-}
-
-func (s *server) startGrpcServer(hostPtr *string, portPtr *int32) {
-
-	var err error
-	s.grpcListener, err = net.Listen("tcp", fmt.Sprintf("%s:%d", *hostPtr, *portPtr))
-
-	if err != nil {
-		Log.Error().AnErr("failed to listen:", err).Send()
-	}
-
-	s.grpcServer = grpc.NewServer()
-	pb.RegisterKVSeviceServer(s.grpcServer, &grpcserver.Server{Cluster: s.cluster})
-	Log.Info().Any("GRPC server listening at ", s.grpcListener.Addr().String()).Send()
-	if err := s.grpcServer.Serve(s.grpcListener); err != nil {
-		Log.Error().AnErr("failed to serve: ", err).Send()
-	}
-
-}
-
-func (s *server) stopGrpcServer() {
-	if s.grpcServer != nil {
-		Log.Info().Msg("Stopping gRPC server...")
-		// s.grpcServer.GracefulStop() // Gracefully stop the server
-		s.grpcServer.Stop()
-		s.grpcListener.Close()
-		Log.Info().Msg("gRPC server stopped.")
-	} else {
-		Log.Warn().Msg("gRPC server is not running.")
-	}
+	return router
 }
 
 func getInfo(c *gin.Context) {

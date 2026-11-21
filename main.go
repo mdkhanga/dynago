@@ -1,7 +1,11 @@
 package main
 
 import (
+	"context"
 	"flag"
+	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/mdkhanga/dynago/logger"
 	"github.com/mdkhanga/dynago/server"
@@ -34,7 +38,16 @@ func main() {
 	portInt32, _ := utils.StringToInt32(*portPtr)
 
 	httpPortInt32, _ := utils.StringToInt32(*httpPort)
-	server := server.New(*host, portInt32, httpPortInt32, *seed)
-	server.Start()
+	srv := server.New(*host, portInt32, httpPortInt32, *seed)
+	if err := srv.Start(); err != nil {
+		Logger.Fatal().Err(err).Msg("Failed to start server")
+	}
+
+	// Run until interrupted (Ctrl-C) or terminated, then shut down cleanly.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	<-ctx.Done()
+
+	srv.Stop()
 
 }

@@ -66,7 +66,9 @@ Flags:
 - Routes each GET/POST to the key's owner node via the hash ring
 
 **Cluster Management** (`cluster/`):
-- `ClusterService`: Singleton managing cluster membership via gossip protocol
+- `cluster.New(self, store)` returns an `IClusterService`; the server creates one per node and passes it to the gRPC server, the gRPC client and every `Peer`
+- The cluster owns the hash ring and holds `self`, a pointer to this node's own entry in the cluster map; "is this me?" checks compare against it, and `AddToCluster` never replaces it
+- Manages cluster membership via gossip protocol
 - Runs periodic gossip every 1 second to share cluster state
 - Marks peers inactive after 15 seconds without updates
 - `ForwardGet` / `ForwardSet`: send a request to the owner node's peer and wait (5s timeout) for the response
@@ -90,27 +92,24 @@ Flags:
 - All peer messages use `ServerMessage` wrapper with oneof content
 
 **Storage** (`storage/memerystore.go`):
-- Global singleton `Store` with in-memory map
+- `storage.NewMemoryStore()` creates the store; the server creates one per node and passes it to the cluster (peers reach it via `cluster.Store()`)
+- In-memory map
 - Thread-safe via mutex locking
 - Simple Get/Set operations for KeyValue pairs (a missing key returns an empty value)
 
 **Consistent Hashing** (`consistenthash/hashring.go`):
 - Virtual node-based ring (150 virtual nodes per node, SHA-256 truncated to 32 bits)
-- Global `cluster.HashRing`; nodes are added in `AddToCluster` and removed in `RemoveFromCluster`
+- Each cluster owns its ring; nodes are added in `AddToCluster` and removed in `RemoveFromCluster`
 - Used to pick the single owner node for each key
-
-**Configuration** (`config/config.go`):
-- Singleton initialized at startup with hostname and ports
-- Used throughout cluster for identifying local node
 
 ### Request Flow
 
 **Write Operation**:
 1. Client POSTs to `/kvstore` with JSON `{"Key": "...", "Value": "..."}`
-2. Server looks up the owner node with `ClusterService.GetNodeForKey()`
-3. If this node is the owner, it stores in `storage.Store`
+2. Server looks up the owner node with `cluster.GetNodeForKey()`
+3. If this node is the owner, it stores in its local store
 4. Otherwise it calls `ForwardSet()`, which sends `FORWARD_SET_REQUEST` to the owner and waits for `FORWARD_SET_RESPONSE`
-5. Each key is stored on exactly one node (no replication). `ClusterService.Replicate()` exists but is not called.
+5. Each key is stored on exactly one node (no replication). `Replicate()` exists but is not called.
 
 **Read Operation**:
 1. Client GETs from `/kvstore/:key`
@@ -140,7 +139,6 @@ Flags:
 - `grpcserver/`: gRPC service implementation (accepting side of streams)
 - `grpcclient/`: gRPC client for connecting to the seed node
 - `storage/`: In-memory key-value storage
-- `config/`: Global configuration singleton
 - `kvmessages/`: Protobuf definition and generated code
 - `consistenthash/`: Consistent hash ring
 - `logger/`: Zerolog-based structured logging
@@ -159,15 +157,15 @@ Flags:
 - Read repair, hinted handoff, anti-entropy, durable storage, deletes: Not implemented
 
 ### Known Issues
-- **Hash rings drift between nodes**: peers learned via gossip (`MergePeerLists`) are added to the cluster map but never to `HashRing`, and peers marked inactive by gossip are not removed from it. Different nodes can therefore route the same key to different owners.
-- **Data races** on `Peer` fields (`Status`, `Timestamp`, `Host`, `Port`) between peer goroutines and `ClusterService`; `go run -race` reports several per node.
+- **Hash rings drift between nodes**: peers learned via gossip (`MergePeerLists`) are added to the cluster map but never to the hash ring, and peers marked inactive by gossip are not removed from it. Different nodes can therefore route the same key to different owners.
+- **Data races** on `Peer` fields (`Status`, `Timestamp`, `Host`, `Port`) between peer goroutines and the cluster; `go run -race` reports several per node.
 - **Forwarded responses can be mismatched**: each peer has a single response channel with no request IDs, so concurrent forwards to the same node can receive each other's responses.
 - **Blocking under lock**: `ClusterInfoGossip` and `Replicate` send to `OutMessagesChan` while holding the cluster mutex; a stuck peer with a full channel blocks the cluster.
 - Liveness uses wall-clock timestamps compared across machines (sensitive to clock skew).
 - HTTP API: missing keys return 200 with an empty value; `BindJSON` errors are ignored; no DELETE; Gin runs in debug mode; no SIGTERM handling.
 
 ### Direction
-Phase 1 of the roadmap replaces the bidirectional stream with unary gRPC RPCs (Get/Put/Delete/Gossip; server-streaming only for bulk transfers), separates membership (heartbeat counters, alive/suspect/dead) from connections, derives the ring purely from alive members, adds versioned last-write-wins (HLC timestamp + node ID), and removes global singletons. Avoid building new features on the current stream/`Peer` code.
+Phase 1 of the roadmap replaces the bidirectional stream with unary gRPC RPCs (Get/Put/Delete/Gossip; server-streaming only for bulk transfers), separates membership (heartbeat counters, alive/suspect/dead) from connections, derives the ring purely from alive members, and adds versioned last-write-wins (HLC timestamp + node ID). Step 1.1 removes global singletons: the cluster, hash ring, store and config globals are already gone; only the package-level loggers remain. Avoid building new features on the current stream/`Peer` code.
 
 ### Logging
 Uses `rs/zerolog` with component-based loggers. Each package creates its own logger via `logger.WithComponent()`.

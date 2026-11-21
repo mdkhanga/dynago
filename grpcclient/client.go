@@ -16,9 +16,14 @@ var (
 	Log = logger.WithComponent("grpcclient").Log
 )
 
-func CallGrpcServer(c cluster.IClusterService, myhost *string, myport *int32, seedHostport *string) error {
+// CallGrpcServer connects to the seed and keeps reconnecting until ctx is cancelled.
+func CallGrpcServer(ctx context.Context, c cluster.IClusterService, myhost *string, myport *int32, seedHostport *string) error {
 
 	for {
+
+		if ctx.Err() != nil {
+			return nil
+		}
 
 		Log.Debug().Msg(" Calling grpc server")
 
@@ -26,14 +31,14 @@ func CallGrpcServer(c cluster.IClusterService, myhost *string, myport *int32, se
 		if err != nil {
 			Log.Error().AnErr("did not connect:", err).Send()
 			Log.Info().Msg("Sleep for 5 sec and try again")
-			time.Sleep(5 * time.Second)
+			if !sleepOrDone(ctx, 5*time.Second) {
+				return nil
+			}
 			continue
 		}
 		defer conn.Close()
 
 		kvClient := pb.NewKVSeviceClient(conn)
-		ctx := context.Background()
-
 		Log.Debug().Msg("Create KVclient")
 
 		stream, err := kvClient.Communicate(ctx)
@@ -41,7 +46,9 @@ func CallGrpcServer(c cluster.IClusterService, myhost *string, myport *int32, se
 			Log.Error().Msg("Error getting bidirectinal strem")
 			conn.Close()
 			Log.Info().Msg("Sleep for 5 sec and try again")
-			time.Sleep(5 * time.Second)
+			if !sleepOrDone(ctx, 5*time.Second) {
+				return nil
+			}
 			continue
 
 		}
@@ -60,8 +67,20 @@ func CallGrpcServer(c cluster.IClusterService, myhost *string, myport *int32, se
 		stream.CloseSend()
 		conn.Close()
 		Log.Info().Msg("Sleep for 5 sec and try again")
-		time.Sleep(5 * time.Second)
+		if !sleepOrDone(ctx, 5*time.Second) {
+			return nil
+		}
 
 	}
 
+}
+
+// sleepOrDone waits for d and returns true, or returns false early if ctx is cancelled.
+func sleepOrDone(ctx context.Context, d time.Duration) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(d):
+		return true
+	}
 }
