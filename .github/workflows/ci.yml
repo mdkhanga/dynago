@@ -28,6 +28,8 @@ jobs:
       - name: build
         run: go build .
       - name: unit tests
+        run: go test ./...
+      - name: unit tests with race detector
         run: go test -race ./...
 
   e2e:

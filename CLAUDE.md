@@ -33,7 +33,7 @@ go test -race ./...    # same unit tests, with the race detector
 make e2e               # end-to-end tests (~3 min)
 ```
 
-Unit tests use Ginkgo v2 and Gomega and live next to the code (`cluster/`, `storage/`).
+Unit tests use Ginkgo v2 and Gomega and live next to the code (`cluster/`, `storage/`, `server/`). `server/server_test.go` starts several nodes in one process; it is built with `//go:build !race` because of the known `Peer` data races, so it runs under `make test` and plain `go test ./...` but not `go test -race`.
 
 End-to-end tests live in `e2e/` behind the `e2e` build tag. They build the `dynago` binary, start real nodes as subprocesses on free localhost ports, and drive them over HTTP, polling with `Eventually` until gossip converges. Specs that cover known bugs are marked pending (`PIt`) until the fix lands. `.vscode/settings.json` sets `-tags=e2e` so gopls can navigate these files.
 
@@ -158,11 +158,11 @@ Flags:
 
 ### Known Issues
 - **Hash rings drift between nodes**: peers learned via gossip (`MergePeerLists`) are added to the cluster map but never to the hash ring, and peers marked inactive by gossip are not removed from it. Different nodes can therefore route the same key to different owners.
-- **Data races** on `Peer` fields (`Status`, `Timestamp`, `Host`, `Port`) between peer goroutines and the cluster; `go run -race` reports several per node.
+- **Data races** on `Peer` fields (`Status`, `Timestamp`, `Host`, `Port`) between peer goroutines and the cluster; `go run -race` reports several per node, which is why the in-process `server` tests are excluded under `-race`.
 - **Forwarded responses can be mismatched**: each peer has a single response channel with no request IDs, so concurrent forwards to the same node can receive each other's responses.
 - **Blocking under lock**: `ClusterInfoGossip` and `Replicate` send to `OutMessagesChan` while holding the cluster mutex; a stuck peer with a full channel blocks the cluster.
 - Liveness uses wall-clock timestamps compared across machines (sensitive to clock skew).
-- HTTP API: missing keys return 200 with an empty value; `BindJSON` errors are ignored; no DELETE; Gin runs in debug mode; no SIGTERM handling.
+- HTTP API: missing keys return 200 with an empty value; `BindJSON` errors are ignored; no DELETE; Gin runs in debug mode.
 
 ### Direction
 Phase 1 of the roadmap replaces the bidirectional stream with unary gRPC RPCs (Get/Put/Delete/Gossip; server-streaming only for bulk transfers), separates membership (heartbeat counters, alive/suspect/dead) from connections, derives the ring purely from alive members, and adds versioned last-write-wins (HLC timestamp + node ID). Step 1.1 removes global singletons: the cluster, hash ring, store and config globals are already gone; only the package-level loggers remain. Avoid building new features on the current stream/`Peer` code.
