@@ -19,8 +19,10 @@ The current design runs all peer traffic over one custom bidirectional gRPC stre
 per connection, with hand-rolled message routing. That causes mismatched forwarded
 responses, data races and nodes that disagree about the hash ring. Phase 1 replaces it.
 
-1. **Remove global singletons.** A `Node` struct owns its config, cluster, ring and
-   store, so several nodes can run in one test process.
+1. **Remove global singletons.** *(done)* The server creates each node's cluster,
+   hash ring and store and passes them in; the cluster keeps a `self` pointer to its
+   own entry. Start/Stop no longer block or sleep, and SIGTERM shuts a node down
+   cleanly. Several nodes now run in one test process (`server/server_test.go`).
 2. **Membership separate from connections.** Stable node IDs; heartbeat counters
    instead of wall-clock timestamps; alive → suspect → dead states.
 3. **Ring derived from membership.** The hash ring is a pure function of the alive
