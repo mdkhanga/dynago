@@ -84,10 +84,11 @@ enum MemberStatus {
 message Member {
   string hostname = 1; // Hostname of the cluster member.
   int32 port = 2;      // Port of the cluster member.
-  int64 timestamp = 3;
+  int64 timestamp = 3; // old liveness: wall-clock ms; removed in 1.2d
   // MemberStatus status = 4;
-  int32 status = 4;
-
+  int32 status = 4;    // old liveness: 0 active, 1 inactive; removed in 1.2d
+  string id = 5;        // node ID, see members.NewID
+  uint64 heartbeat = 6; // incremented by the node itself every gossip round
 }
 
 message Cluster {
