@@ -33,7 +33,7 @@ go test -race ./...    # same unit tests, with the race detector
 make e2e               # end-to-end tests (~3 min)
 ```
 
-Unit tests use Ginkgo v2 and Gomega and live next to the code (`cluster/`, `storage/`, `server/`). `server/server_test.go` starts several nodes in one process; it is built with `//go:build !race` because of the known `Peer` data races, so it runs under `make test` and plain `go test ./...` but not `go test -race`.
+Unit tests use Ginkgo v2 and Gomega and live next to the code (`cluster/`, `members/`, `storage/`, `server/`). `server/server_test.go` starts several nodes in one process; it is built with `//go:build !race` because of the known `Peer` data races, so it runs under `make test` and plain `go test ./...` but not `go test -race`.
 
 End-to-end tests live in `e2e/` behind the `e2e` build tag. They build the `dynago` binary, start real nodes as subprocesses on free localhost ports, and drive them over HTTP, polling with `Eventually` until gossip converges. Specs that cover known bugs are marked pending (`PIt`) until the fix lands. `.vscode/settings.json` sets `-tags=e2e` so gopls can navigate these files.
 
@@ -68,9 +68,8 @@ Flags:
 **Cluster Management** (`cluster/`):
 - `cluster.New(self, store)` returns an `IClusterService`; the server creates one per node and passes it to the gRPC server, the gRPC client and every `Peer`
 - The cluster owns the hash ring and holds `self`, a pointer to this node's own entry in the cluster map; "is this me?" checks compare against it, and `AddToCluster` never replaces it
-- Manages cluster membership via gossip protocol
-- Runs periodic gossip every 1 second to share cluster state
-- Marks peers inactive after 15 seconds without updates
+- Owns a `members.Membership` (see below) and gossips it every second; `Members()` returns the alive and suspect members, which `/members` reports
+- When a member dies, closes the connection to its address, unless another member is now alive there (the node restarted)
 - `ForwardGet` / `ForwardSet`: send a request to the owner node's peer and wait (5s timeout) for the response
 - `Peer`: Represents a connection to another node with bidirectional streaming
 - Each peer runs goroutines: receiveLoop, sendLoop, processMessageLoop, and (dialing side only) pingLoop
@@ -80,6 +79,13 @@ Flags:
 - Two peer instances per connection: the dialing side (`Clientend=false`, runs the ping loop) and the accepting side (`Clientend=true`, created in `grpcserver`). Note: the field comment in `peer.go` describes this backwards.
 - Messages flow through buffered channels: `InMessagesChan` and `OutMessagesChan` (capacity: 100)
 - Forwarded responses are delivered through per-peer `getResponseChan` / `setResponseChan` (capacity 1, no request IDs)
+
+**Membership** (`members/membership.go`):
+- `members.Membership`: a gossip-style heartbeat failure detector with no networking of its own
+- Each node has an ID from `members.NewID(startTime)`; a restarted node gets a new, larger ID, and the newer incarnation at an address wins
+- `Tick` increments this node's heartbeat; `Merge` takes a higher heartbeat from gossip as proof a member is alive; `Sweep` moves members alive → suspect (5s without an increase) → dead (15s) → forgotten (60s later)
+- Idle time is measured with the local clock only; clocks are never compared across machines
+- Dead members are kept as tombstones and never revived by later gossip
 
 **Stream Abstraction** (`cluster/streams.go`):
 - `IStream` interface unifies client and server gRPC streams
@@ -125,17 +131,18 @@ Flags:
 5. Gossip spreads membership; nodes learned via gossip are dialed with `Peer.Init()`
 
 **Gossip Protocol**:
-1. Every second, each node sends `CLUSTER_INFO_REQUEST` to the active peers on connections it accepted (`Clientend=true`)
-2. Message contains full membership list with wall-clock timestamps
-3. Recipients merge received list with local state (newer timestamp wins)
-4. Recipient responds with `CLUSTER_INFO_RESPONSE` containing entries the sender is missing or has older
-5. Nodes mark peers inactive if no update received for 15 seconds
+1. Every second, each node calls `Tick` and `Sweep` on its membership, then sends `CLUSTER_INFO_REQUEST` to the active peers on connections it accepted (`Clientend=true`)
+2. The message carries the alive and suspect members: ID, host, port and heartbeat
+3. Recipients `Merge` the list; members that joined and have no working connection are dialed with `Peer.Init()`
+4. The recipient responds with `CLUSTER_INFO_RESPONSE` carrying its full member list, which is how the dialing side's own heartbeat reaches the other node
+5. A member whose heartbeat has not increased for 15 seconds is dead, and its connection is closed
 
 ### Key Packages
 
 - `main.go`: Parses flags, initializes server
 - `server/`: HTTP and gRPC server management, request routing
-- `cluster/`: Peer-to-peer clustering, gossip, membership, request forwarding
+- `cluster/`: Peer-to-peer connections, gossip, request forwarding
+- `members/`: Membership and the heartbeat failure detector
 - `grpcserver/`: gRPC service implementation (accepting side of streams)
 - `grpcclient/`: gRPC client for connecting to the seed node
 - `storage/`: In-memory key-value storage
@@ -161,11 +168,11 @@ Flags:
 - **Data races** on `Peer` fields (`Status`, `Timestamp`, `Host`, `Port`) between peer goroutines and the cluster; `go run -race` reports several per node, which is why the in-process `server` tests are excluded under `-race`.
 - **Forwarded responses can be mismatched**: each peer has a single response channel with no request IDs, so concurrent forwards to the same node can receive each other's responses.
 - **Blocking under lock**: `ClusterInfoGossip` and `Replicate` send to `OutMessagesChan` while holding the cluster mutex; a stuck peer with a full channel blocks the cluster.
-- Liveness uses wall-clock timestamps compared across machines (sensitive to clock skew).
+- `Peer.Timestamp`, `Peer.Status`, `Peer.Mine` and the proto `Member.timestamp`/`status` fields are leftovers from the old timestamp-based liveness; they no longer decide liveness and are removed in step 1.2d.
 - HTTP API: missing keys return 200 with an empty value; `BindJSON` errors are ignored; no DELETE; Gin runs in debug mode.
 
 ### Direction
-Phase 1 of the roadmap replaces the bidirectional stream with unary gRPC RPCs (Get/Put/Delete/Gossip; server-streaming only for bulk transfers), separates membership (heartbeat counters, alive/suspect/dead) from connections, derives the ring purely from alive members, and adds versioned last-write-wins (HLC timestamp + node ID). Step 1.1 removes global singletons: the cluster, hash ring, store and config globals are already gone; only the package-level loggers remain. Avoid building new features on the current stream/`Peer` code.
+Phase 1 of the roadmap replaces the bidirectional stream with unary gRPC RPCs (Get/Put/Delete/Gossip; server-streaming only for bulk transfers), separates membership (heartbeat counters, alive/suspect/dead) from connections, derives the ring purely from alive members, and adds versioned last-write-wins (HLC timestamp + node ID). Step 1.1 removed the global singletons (only the package-level loggers remain). Step 1.2 has put liveness on heartbeat counters (`members` package); the old `Peer` liveness fields are still to be removed. Avoid building new features on the current stream/`Peer` code.
 
 ### Logging
 Uses `rs/zerolog` with component-based loggers. Each package creates its own logger via `logger.WithComponent()`.

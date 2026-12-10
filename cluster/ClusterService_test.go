@@ -4,6 +4,8 @@ import (
 	"time"
 
 	"github.com/mdkhanga/dynago/cluster"
+	pb "github.com/mdkhanga/dynago/kvmessages"
+	"github.com/mdkhanga/dynago/members"
 	"github.com/mdkhanga/dynago/storage"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -191,6 +193,35 @@ var _ = Describe("ClusterService", func() {
 				exists, err := clusterService.Exists(host1, port1)
 				Expect(err).ToNot(HaveOccurred())
 				Expect(exists).To(BeTrue()) // Still exists, just marked inactive
+			})
+		})
+	})
+
+	Describe("MergePeerLists", func() {
+		Context("when a member restarts at the same address", func() {
+			It("keeps the connection to that address", func() {
+				peer := &cluster.Peer{Host: &host1, Port: &port1, Timestamp: time.Now().UnixMilli()}
+				clusterService.AddToCluster(peer)
+
+				oldID := members.NewID(time.Now())
+				newID := members.NewID(time.Now().Add(time.Minute))
+
+				// Already connected: the peer is not replaced by a new dial.
+				clusterService.MergePeerLists([]*pb.Member{{Id: oldID, Hostname: host1, Port: port1, Heartbeat: 1}}, false)
+				Expect(clusterService.ListCluster()).To(ContainElement(peer))
+
+				// The newer incarnation replaces the old one, which dies, but the
+				// connection to the address stays open.
+				clusterService.MergePeerLists([]*pb.Member{{Id: newID, Hostname: host1, Port: port1, Heartbeat: 1}}, false)
+				Expect(clusterService.ListCluster()).To(ContainElement(peer))
+				Expect(peer.Status).To(Equal(0))
+
+				var ids []string
+				for _, m := range clusterService.Members() {
+					ids = append(ids, m.ID)
+				}
+				Expect(ids).To(ContainElement(newID))
+				Expect(ids).ToNot(ContainElement(oldID))
 			})
 		})
 	})

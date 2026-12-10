@@ -232,22 +232,9 @@ func (s *server) getMembers(c *gin.Context) {
 }
 
 func (s *server) GetPeerList() []string {
-
-	peers, _ := s.cluster.ListCluster()
-
-	var peerhostports []string
-
-	for _, p := range peers {
-
-		if p.Status == 1 {
-			continue
-		}
-
-		ph := fmt.Sprintf("%s:%d", *p.Host, *p.Port)
-		peerhostports = append(peerhostports, ph)
-
+	var addrs []string
+	for _, m := range s.cluster.Members() {
+		addrs = append(addrs, m.Addr)
 	}
-
-	return peerhostports
-
+	return addrs
 }

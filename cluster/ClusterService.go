@@ -10,8 +10,10 @@ import (
 	"github.com/mdkhanga/dynago/consistenthash"
 	pb "github.com/mdkhanga/dynago/kvmessages"
 	"github.com/mdkhanga/dynago/logger"
+	"github.com/mdkhanga/dynago/members"
 	"github.com/mdkhanga/dynago/models"
 	"github.com/mdkhanga/dynago/storage"
+	"github.com/mdkhanga/dynago/utils"
 )
 
 var (
@@ -24,6 +26,7 @@ type cluster struct {
 	ring       *consistenthash.HashRing
 	store      *storage.MemoryStore
 	self       *Peer // this node's own entry in clusterMap
+	members    *members.Membership
 	stopGossip chan struct{}
 	stopOnce   sync.Once
 }
@@ -43,6 +46,7 @@ type IClusterService interface {
 	Start()
 	Store() *storage.MemoryStore
 	Self() *Peer
+	Members() []members.Member
 }
 
 func (c *cluster) Start() {
@@ -140,6 +144,8 @@ func (c *cluster) Exists(hostname string, port int32) (bool, error) {
 
 func New(self *Peer, store *storage.MemoryStore) IClusterService {
 
+	now := time.Now()
+	selfAddr := fmt.Sprintf("%s:%d", *self.Host, *self.Port)
 	c := &cluster{
 		mu:         sync.Mutex{},
 		clusterMap: make(map[string]*Peer),
@@ -147,6 +153,7 @@ func New(self *Peer, store *storage.MemoryStore) IClusterService {
 		store:      store,
 		stopGossip: make(chan struct{}),
 		self:       self,
+		members:    members.NewMembership(members.NewID(now), selfAddr, members.DefaultTimeouts, now),
 	}
 	c.AddToCluster(self)
 	return c
@@ -155,6 +162,11 @@ func New(self *Peer, store *storage.MemoryStore) IClusterService {
 // Self returns this node's own entry in the cluster.
 func (c *cluster) Self() *Peer {
 	return c.self
+}
+
+// Members returns the alive and suspect members, including this node, sorted by address.
+func (c *cluster) Members() []members.Member {
+	return c.members.Members()
 }
 
 // Store returns the node's local key-value store.
@@ -171,71 +183,25 @@ func (c *cluster) ClusterInfoGossip() {
 			return
 		case <-time.After(1 * time.Second):
 
-			var items []string
+			now := time.Now()
+			c.members.Tick(now)
+			c.closeDead(c.members.Sweep(now).Died)
 
-			i := 0
-
-			c.mu.Lock()
-
-			members := make([]*pb.Member, len(c.clusterMap))
-
-			for _, pr := range c.clusterMap {
-
-				now := time.Now().UnixMilli()
-
-				pr.mu.Lock()
-				if pr == c.self {
-					pr.Timestamp = time.Now().UnixMilli()
-				}
-
-				if now-pr.Timestamp > 15000 && pr.Mine == false {
-					pr.Status = 1 // Mark as inactive
-					pr.Stop()
-
-				} else {
-					items = append(items, fmt.Sprintf("%s:%d", *pr.Host, *pr.Port))
-				}
-
-				members[i] = &pb.Member{Hostname: *pr.Host, Port: *pr.Port, Timestamp: pr.Timestamp, Status: int32(pr.Status)}
-
-				i++
-
-				pr.mu.Unlock()
-
-			}
-			c.mu.Unlock()
-
-			cls := pb.Cluster{Members: members}
-
-			clsReq := pb.ClusterInfoRequest{Cluster: &cls}
-
-			clsServerMsg := pb.ServerMessage{
-				Type:    pb.MessageType_CLUSTER_INFO_REQUEST,
-				Content: &pb.ServerMessage_ClusterInfoRequest{ClusterInfoRequest: &clsReq},
+			msg := &pb.ServerMessage{
+				Type: pb.MessageType_CLUSTER_INFO_REQUEST,
+				Content: &pb.ServerMessage_ClusterInfoRequest{ClusterInfoRequest: &pb.ClusterInfoRequest{
+					Cluster: &pb.Cluster{Members: toProto(c.members.Members())},
+				}},
 			}
 
 			c.mu.Lock()
 			for _, pr := range c.clusterMap {
-
-				if pr == c.self {
+				if pr == c.self || !pr.Clientend || pr.Status == 1 {
 					continue
 				}
-
-				if pr.Clientend != true {
-					continue
-				}
-
-				if pr.Status == 1 {
-					continue
-				}
-
-				pr.OutMessagesChan <- &clsServerMsg
-
+				pr.OutMessagesChan <- msg
 			}
 			c.mu.Unlock()
-
-			// result := strings.Join(items, ", ")
-			// Log.Info().Str("Cluster members", result).Send()
 
 		}
 
@@ -270,79 +236,83 @@ func (c *cluster) Replicate(kv *models.KeyValue) {
 
 func (c *cluster) MergePeerLists(received []*pb.Member, response bool) []*pb.Member {
 
+	ch := c.members.Merge(fromProto(received), time.Now())
+	c.closeDead(ch.Died)
+
+	// Dial members we have no working connection to.
+	c.mu.Lock()
+	for _, m := range ch.Joined {
+		if p, ok := c.clusterMap[m.Addr]; ok && p.Status != 1 {
+			continue
+		}
+		host, port, err := utils.ParseHostPort(m.Addr)
+		if err != nil {
+			Log.Error().Err(err).Str("addr", m.Addr).Msg("Bad member address")
+			continue
+		}
+		p := NewPeerWithoutStream(c, &host, &port, time.Now().UnixMilli(), 0)
+		c.clusterMap[m.Addr] = p
+		go p.Init()
+	}
+	c.mu.Unlock()
+
+	// Reply with the full list: it carries this node's own heartbeat back to the sender.
+	if !response {
+		return nil
+	}
+	return toProto(c.members.Members())
+
+}
+
+// closeDead stops the connection to each member that died, unless another
+// member is now alive at the same address: the node restarted, and that
+// connection may already belong to the new incarnation.
+func (c *cluster) closeDead(died []members.Member) {
+
+	if len(died) == 0 {
+		return
+	}
+	live := make(map[string]bool)
+	for _, m := range c.members.Members() {
+		live[m.Addr] = true
+	}
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	for _, m := range died {
+		if live[m.Addr] {
+			continue
+		}
+		if p, ok := c.clusterMap[m.Addr]; ok && p != c.self {
+			p.Status = 1
+			p.Stop()
+		}
+	}
+}
 
+// toProto converts members to their gossip form.
+func toProto(ms []members.Member) []*pb.Member {
+	out := make([]*pb.Member, 0, len(ms))
+	for _, m := range ms {
+		host, port, err := utils.ParseHostPort(m.Addr)
+		if err != nil {
+			continue
+		}
+		out = append(out, &pb.Member{Id: m.ID, Hostname: host, Port: port, Heartbeat: m.Heartbeat})
+	}
+	return out
+}
+
+// fromProto converts gossiped members, skipping entries without an ID.
+func fromProto(received []*pb.Member) []members.Member {
+	out := make([]members.Member, 0, len(received))
 	for _, m := range received {
-
-		key := fmt.Sprintf("%s:%d", m.Hostname, m.Port)
-
-		if existingPeer, exists := c.clusterMap[key]; exists {
-
-			// Log.Info().Str("Merge found key do not need to call connect", key).Send()
-
-			// Conflict resolution based on timestamp
-			if m.Timestamp >= existingPeer.Timestamp {
-
-				existingPeer.mu.Lock()
-				existingPeer.Timestamp = m.Timestamp
-				existingPeer.Status = int(m.Status)
-				existingPeer.mu.Unlock()
-
-			}
-		} else {
-
-			// New peer
-			p := NewPeerWithoutStream(c, &m.Hostname, &m.Port, m.Timestamp, int(m.Status))
-
-			// Log.Info().Str("merged did not find key. need to call init and perhaps connect", key).Send()
-			c.clusterMap[key] = p
-			go p.Init()
-
-			/* c.clusterMap[key] = &Peer{
-				Host:      &m.Hostname,
-				Port:      &m.Port,
-				Timestamp: m.Timestamp,
-				Status:    int(m.Status),
-			} */
-
+		if m.Id == "" {
+			continue
 		}
-
+		out = append(out, members.Member{ID: m.Id, Addr: fmt.Sprintf("%s:%d", m.Hostname, m.Port), Heartbeat: m.Heartbeat})
 	}
-
-	// send back updates to the sender
-	var responseMembers []*pb.Member
-
-	if response {
-		// Create a map for quick lookup of received members
-		receivedMap := make(map[string]*pb.Member)
-		for _, member := range received {
-			key := fmt.Sprintf("%s:%d", member.Hostname, member.Port)
-			receivedMap[key] = member
-		}
-
-		// Check for additional members or members with a different status and more recent timestamp
-		for key, peer := range c.clusterMap {
-			receivedMember, exists := receivedMap[key]
-
-			if exists && peer == c.self {
-				continue
-			}
-
-			if !exists || peer.Timestamp >= receivedMember.Timestamp {
-
-				responseMembers = append(responseMembers, &pb.Member{
-					Hostname:  *peer.Host,
-					Port:      *peer.Port,
-					Timestamp: peer.Timestamp,
-					Status:    int32(peer.Status),
-				})
-			}
-		}
-	}
-
-	return responseMembers
-
+	return out
 }
 
 // GetNodeForKey returns the node ID (host:port) responsible for storing the given key
