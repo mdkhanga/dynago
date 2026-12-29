@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/rand"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	pb "github.com/mdkhanga/dynago/kvmessages"
@@ -19,9 +20,7 @@ type Peer struct {
 	cluster   IClusterService
 	stream    IStream
 	conn      *grpc.ClientConn
-	Timestamp int64
-	Status    int  // 0 = Active, 1 = Inactive, 2 = unknown
-	Mine      bool // true means peer is directly connected to me
+	closed    atomic.Bool // set once by Stop
 	stopChan  chan struct{}
 	once      sync.Once
 	Clientend bool // true = clientside of the peer false = server side of the peer
@@ -43,6 +42,7 @@ type IPeer interface {
 
 func (p *Peer) close() {
 	p.once.Do(func() {
+		p.closed.Store(true)
 		if p.stopChan != nil {
 			close(p.stopChan)
 		}
@@ -53,9 +53,12 @@ func (p *Peer) close() {
 
 }
 
-func (p *Peer) Init() {
+// Closed reports whether the connection to this peer has been stopped.
+func (p *Peer) Closed() bool {
+	return p.closed.Load()
+}
 
-	p.stopChan = make(chan struct{})
+func (p *Peer) Init() {
 
 	if p.stream == nil {
 		Log.Info().Int32("No connection we need to call connect for", *p.Port).Send()
@@ -106,7 +109,6 @@ func NewPeer(c IClusterService, s IStream, client bool) *Peer {
 		stopChan:  make(chan struct{}),
 		once:      sync.Once{},
 		Clientend: client,
-		Timestamp: time.Now().UnixMilli(),
 
 		InMessagesChan:  make(chan *pb.ServerMessage, 100),
 		OutMessagesChan: make(chan *pb.ServerMessage, 100),
@@ -115,13 +117,11 @@ func NewPeer(c IClusterService, s IStream, client bool) *Peer {
 	}
 }
 
-func NewPeerWithoutStream(c IClusterService, host *string, p *int32, ts int64, status int) *Peer {
+func NewPeerWithoutStream(c IClusterService, host *string, p *int32) *Peer {
 	return &Peer{
 		cluster:   c,
 		Host:      host,
 		Port:      p,
-		Timestamp: ts,
-		Status:    status,
 		stopChan:  make(chan struct{}),
 		once:      sync.Once{},
 		Clientend: false,
@@ -140,10 +140,6 @@ func (p *Peer) receiveLoop() {
 	count := 0
 
 	for {
-
-		if p.Status == 1 {
-			return
-		}
 
 		select {
 
@@ -183,11 +179,6 @@ func (p *Peer) sendLoop() {
 
 	for {
 
-		if p.Status == 1 {
-			Log.Info().Msg("Peer is inactive. Exit send loop")
-			return
-		}
-
 		select {
 
 		case <-p.stopChan:
@@ -207,10 +198,6 @@ func (p *Peer) sendLoop() {
 func (p *Peer) processMessageLoop() {
 
 	for {
-
-		if p.Status == 1 {
-			return
-		}
 
 		select {
 
@@ -239,32 +226,15 @@ func (p *Peer) processMessageLoop() {
 				}
 
 				exists, _ := p.cluster.Exists(host, port)
-
-				if !exists {
-
+				if !exists || p.Port == nil {
 					p.Host = &host
 					p.Port = &port
-					p.Timestamp = time.Now().UnixMilli()
-					p.Mine = false
-
-					p.cluster.AddToCluster(p)
+				}
+				p.cluster.AddToCluster(p)
+				if !exists {
 					Log.Info().Str("Hostname", host).
 						Int32("Port", port).
 						Msg("Added new server to Cluster")
-
-				} else {
-					// just update the timestamp
-
-					p.Timestamp = time.Now().UnixMilli()
-					if p.Port == nil {
-						p.Host = &host
-						p.Port = &port
-						p.Mine = false
-					}
-
-					p.Status = 0
-					p.cluster.AddToCluster(p)
-
 				}
 
 				p.OutMessagesChan <- response
@@ -376,10 +346,6 @@ func (p *Peer) pingLoop() {
 	// ctx := p.stream.Context()
 
 	for {
-
-		if p.Status == 1 {
-			return
-		}
 
 		select {
 

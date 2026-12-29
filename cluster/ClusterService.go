@@ -33,7 +33,6 @@ type cluster struct {
 
 type IClusterService interface {
 	AddToCluster(m *Peer) error
-	RemoveFromCluster(Hostname string, port int32) error
 	ListCluster() ([]*Peer, error)
 	Exists(Hostnanme string, port int32) (bool, error)
 	ClusterInfoGossip()
@@ -89,31 +88,12 @@ func (c *cluster) AddToCluster(m *Peer) error {
 	// Check if this is a new node or just an update
 	_, existsInCluster := c.clusterMap[key]
 
-	m.Status = 0
 	c.clusterMap[key] = m
 
 	// Only add node to hash ring if it's new
 	if !existsInCluster {
 		c.ring.AddNode(key)
 	}
-
-	return nil
-}
-
-func (c *cluster) RemoveFromCluster(Hostname string, port int32) error {
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	key := fmt.Sprintf("%s:%d", Hostname, port)
-	if _, exists := c.clusterMap[key]; !exists {
-		return fmt.Errorf("member %s does not exist in the cluster", key)
-	}
-
-	c.clusterMap[key].Status = 1
-
-	// Remove node from hash ring
-	c.ring.RemoveNode(key)
 
 	return nil
 }
@@ -196,7 +176,7 @@ func (c *cluster) ClusterInfoGossip() {
 
 			c.mu.Lock()
 			for _, pr := range c.clusterMap {
-				if pr == c.self || !pr.Clientend || pr.Status == 1 {
+				if pr == c.self || !pr.Clientend || pr.Closed() {
 					continue
 				}
 				pr.OutMessagesChan <- msg
@@ -242,7 +222,7 @@ func (c *cluster) MergePeerLists(received []*pb.Member, response bool) []*pb.Mem
 	// Dial members we have no working connection to.
 	c.mu.Lock()
 	for _, m := range ch.Joined {
-		if p, ok := c.clusterMap[m.Addr]; ok && p.Status != 1 {
+		if p, ok := c.clusterMap[m.Addr]; ok && !p.Closed() {
 			continue
 		}
 		host, port, err := utils.ParseHostPort(m.Addr)
@@ -250,7 +230,7 @@ func (c *cluster) MergePeerLists(received []*pb.Member, response bool) []*pb.Mem
 			Log.Error().Err(err).Str("addr", m.Addr).Msg("Bad member address")
 			continue
 		}
-		p := NewPeerWithoutStream(c, &host, &port, time.Now().UnixMilli(), 0)
+		p := NewPeerWithoutStream(c, &host, &port)
 		c.clusterMap[m.Addr] = p
 		go p.Init()
 	}
@@ -284,7 +264,6 @@ func (c *cluster) closeDead(died []members.Member) {
 			continue
 		}
 		if p, ok := c.clusterMap[m.Addr]; ok && p != c.self {
-			p.Status = 1
 			p.Stop()
 		}
 	}
@@ -328,7 +307,7 @@ func (c *cluster) ForwardGet(nodeID string, key string) (*models.KeyValue, error
 	var peer *Peer
 	for _, pr := range c.clusterMap {
 		peerID := fmt.Sprintf("%s:%d", *pr.Host, *pr.Port)
-		if peerID == nodeID && pr.Status == 0 {
+		if peerID == nodeID && !pr.Closed() {
 			// Prefer client-side peers (Clientend=false) as they initiated the connection
 			if peer == nil || pr.Clientend == false {
 				peer = pr
@@ -379,7 +358,7 @@ func (c *cluster) ForwardSet(nodeID string, key string, value string) error {
 	var peer *Peer
 	for _, pr := range c.clusterMap {
 		peerID := fmt.Sprintf("%s:%d", *pr.Host, *pr.Port)
-		if peerID == nodeID && pr.Status == 0 {
+		if peerID == nodeID && !pr.Closed() {
 			// Prefer client-side peers (Clientend=false) as they initiated the connection
 			if peer == nil || pr.Clientend == false {
 				peer = pr

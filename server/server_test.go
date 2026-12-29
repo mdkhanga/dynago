@@ -1,8 +1,3 @@
-// Excluded under -race: running nodes have known data races on Peer fields
-// (see Known Issues in CLAUDE.md). Remove this tag once Phase 1 replaces Peer.
-
-//go:build !race
-
 package server_test
 
 import (

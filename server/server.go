@@ -45,7 +45,7 @@ type IServer interface {
 func New(host string, grpcport int32, httpPort int32, seed string) IServer {
 
 	store := storage.NewMemoryStore()
-	self := &cluster.Peer{Host: &host, Port: &grpcport, Timestamp: time.Now().UnixMilli(), Status: 0, Mine: true, Clientend: false}
+	self := &cluster.Peer{Host: &host, Port: &grpcport}
 	return &server{Host: host, HttpPort: httpPort, GrpcPort: grpcport, Seed: seed,
 		store: store, cluster: cluster.New(self, store)}
 }

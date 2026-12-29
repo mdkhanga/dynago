@@ -64,7 +64,6 @@ func CallGrpcServer(ctx context.Context, c cluster.IClusterService, myhost *stri
 
 		// <-stopChan
 		Log.Info().Msg("Stopping message processing due to stream error")
-		stream.CloseSend()
 		conn.Close()
 		Log.Info().Msg("Sleep for 5 sec and try again")
 		if !sleepOrDone(ctx, 5*time.Second) {
